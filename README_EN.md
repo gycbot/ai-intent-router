@@ -1,7 +1,7 @@
 # ai-intent-router
 
 > **Stop burning tokens on 5-round vague rewrites—and stop wasting expiring quota on random busywork.**
-> A **zero-token, 100% model-agnostic** 3-stage efficiency kit for AI Agents: **Intent & Quota Router + 5-Question Intent Decoder + Anti-Fluff Completion Gate**.
+> A **zero-token, 100% model-agnostic** efficiency kit for AI Agents: **Intent & Quota Router + reasoning/action chain selection + targeted prompt skeleton + 5-Question Intent Decoder + Anti-Fluff Completion Gate**.
 
 [中文文档](README.md) | English
 
@@ -20,6 +20,29 @@ Most people paying for top-tier AI plans lose out at both ends:
 2. **5-Question Decoder (`prompts/five-question-decoder.md`)** — Rewrites the problem before acting: *Trigger → Real Goal → Hidden Gaps → 1–3 Leverage Actions → Immediate First Wave*.
 3. **Zero-Island Rules & Anti-Fluff Gate (`ai-intent-gate`)** — Wires rules into `AGENTS.md` and `.cursor/rules/`, and blocks fake completions that only deliver a cron job, weekly plan, or empty SOP without a verified artifact path.
 
+
+## AI Model + Context = Output
+
+Same model, same input, very different results. The model half is shared. The half that moves the result is context: background, constraints, acceptance criteria, plus the order the model thinks in and the steps it takes.
+
+After choosing a mode (`CHAT` / `DIRECT` / `STANDARD_DEEP` / `HEAVY_DEEP`), the router classifies the task with lightweight keywords (`coding` / `research` / `content` / `architecture` / `debug` / `ops`) and adds three fields:
+
+| Field | What it selects |
+| :--- | :--- |
+| `reasoning_chain` | Name + thinking steps. Deep mode reaches intent decoding, constraint extraction, multi-angle review, then convergence. |
+| `action_chain` | Name + execution steps. Deep mode reaches inventory of existing assets, a real first artifact, acceptance checks, then delivery. |
+| `prompt_skeleton` | Targeted prompt with three sections: background, constraints, acceptance criteria, plus the two chains. Paste it into any model. |
+
+```bash
+ai-intent-router "Write a comparison post about AI tools"
+ai-intent-router "Write a comparison post about AI tools" --human
+ai-intent-router "Write a comparison post about AI tools" --emit-prompt
+```
+
+`--emit-prompt` prints a copy-paste context block. If quota input upgrades the mode, both chains are selected again for the final mode.
+
+Rule snippets for local agent files live in `templates/AGENTS.snippet.md` and `templates/CLAUDE.snippet.md`. `install.sh --init-project` writes them into `AGENTS.md` and `CLAUDE.md`.
+
 ## One-Line Install
 
 Requires Python 3.9+ (zero third-party dependencies):
@@ -37,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/gycbot/ai-intent-router/main/instal
 ## Quick Start
 
 ```bash
-# Run built-in tests (20 router cases + 8 gate cases)
+# Run built-in tests (10 intent + 10 quota + 9 chain cases, plus 8 gate cases)
 ai-intent-router --selftest
 ai-intent-gate --selftest
 

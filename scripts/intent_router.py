@@ -20,8 +20,15 @@ Output JSON:
     "reason": "...",
     "explicit_prefix": null | "深度分析" | "深度" | "直办" | "deep" | "direct",
     "signals": [...],
-    "required_actions": [...]
+    "required_actions": [...],
+    "task_type": "coding" | "research" | "content" | "architecture" | "debug" | "ops" | "general" | "chat",
+    "reasoning_chain": {"name": "...", "task_type": "...", "steps": [...]},
+    "action_chain": {"name": "...", "task_type": "...", "steps": [...]},
+    "prompt_skeleton": {"background": "...", "constraints": "...", "acceptance": "...", "template": "..."}
   }
+
+  ai-intent-router "Your request text" --emit-prompt   # print a copy-paste context block for any model
+  ai-intent-router "Your request text" --human        # print a human-readable summary
 """
 from __future__ import annotations
 
@@ -319,7 +326,8 @@ def apply_quota_and_history(
         result["next_value_note"] = "历史任务已读取，但当前没有富余额度，不额外推演消耗额度的动作"
     else:
         result["next_value_inference"] = None
-    return result
+    # Mode may have changed above; re-select chains for the final mode.
+    return attach_chains(result, raw)
 
 
 def _merge_model_dict(mapping: dict[str, str], loaded: dict[str, Any]) -> None:
@@ -380,7 +388,251 @@ def build_result(
     }
 
 
-def route_intent(text: str, model_map: dict[str, str] | None = None) -> dict[str, Any]:
+# ===== Reasoning chain / action chain / prompt skeleton (zero-token, model-agnostic) =====
+# AI Model + Context = Output. The model half is shared; this layer fills the context half:
+# which order to think in (reasoning_chain), which steps to execute (action_chain),
+# and a targeted prompt skeleton (background / constraints / acceptance criteria).
+
+TASK_TYPE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("debug", re.compile(r"(报错|出错|失败|崩溃|异常|排查|修复|不通|卡住|为什么.*(慢|失败|不行)|debug|traceback|error|crash|fix bug|broken)", re.I)),
+    ("architecture", re.compile(r"(架构|机制|系统设计|管线|流程设计|重构|路由|前置判断|规则体系|architecture|pipeline|refactor|mechanism|system design)", re.I)),
+    ("coding", re.compile(r"(代码|脚本|函数|接口|实现|编程|单测|测试用例|仓库|命令行|code|coding|script|function|implement|api|cli|unit test|refactor code)", re.I)),
+    ("research", re.compile(r"(调研|搜一下|找一下|有没有类似|对比|测评|github|开源|资料|research|compare|benchmark|survey|look up)", re.I)),
+    ("content", re.compile(r"(文案|视频|出片|剪辑|海报|封面|选题|脚本|文章|软文|帖子|标题|小红书|公众号|笔记|copy|video|post|article|script|title|caption|draft)", re.I)),
+    ("ops", re.compile(r"(部署|发布|上线|运维|监控|排期|定时|备份|额度|配置|deploy|release|ops|monitor|schedule|backup|quota|config)", re.I)),
+]
+
+TASK_TYPE_LABELS: dict[str, str] = {
+    "chat": "闲聊",
+    "general": "通用任务",
+    "coding": "编码实现",
+    "research": "调研对比",
+    "content": "内容创作",
+    "architecture": "架构机制",
+    "debug": "排障修复",
+    "ops": "运维发布",
+}
+
+# Task-specific thinking step inserted into deep reasoning chains.
+TASK_REASONING_FOCUS: dict[str, str] = {
+    "coding": "代码视角：先读现有代码与调用方，确认接口、边界条件和回归风险，再决定改哪里",
+    "research": "调研视角：先定对比维度与可信来源，区分事实、观点与过时信息，再下结论",
+    "content": "受众视角：先判断目标读者是谁、为什么会划走或看完，再决定开头、结构与语气",
+    "architecture": "系统视角：从自动化、解耦、可替换模型三个角度看现状，找出反复出问题的根因",
+    "debug": "证据视角：先复现问题并收集日志/报错等底层证据，定位根因而不是表面症状",
+    "ops": "运行视角：先确认当前环境、依赖与回滚方式，评估改动对线上稳定性的影响",
+    "general": "结果视角：把字面要求翻译成可验证的最终结果，列出达成它必须满足的条件",
+    "chat": "语气视角：判断对方是寒暄还是确认，保持自然简短",
+}
+
+TASK_ACTION_FOCUS: dict[str, str] = {
+    "coding": "在现有代码上做最小正确改动，并运行测试或命令验证",
+    "research": "整理带来源的对比结论，标出推荐项与理由",
+    "content": "产出可直接发布的第一版成稿（标题、正文、必要配图说明）",
+    "architecture": "产出可落地的方案并先实现其中最关键的一段，用真实运行结果证明",
+    "debug": "修复根因并复现验证问题已消失，补一条防回归检查",
+    "ops": "执行变更并验证服务/流程状态正常，保留回滚路径",
+    "general": "产出第一版真实产物（文件、数据或结果）",
+    "chat": "直接自然回复",
+}
+
+
+def classify_task_type(raw: str, mode: str) -> str:
+    """Lightweight keyword classification. Returns one of the TASK_TYPE_LABELS keys."""
+    if mode == "CHAT":
+        return "chat"
+    body = raw or ""
+    best, best_score = "general", 0
+    for name, pat in TASK_TYPE_PATTERNS:
+        score = len(pat.findall(body))
+        if score > best_score:
+            best, best_score = name, score
+    if best == "general" and mode == "DIRECT":
+        return "general"
+    return best
+
+
+def _strip_prefix(raw: str) -> str:
+    for pat in (PREFIX_HEAVY, PREFIX_DIRECT):
+        m = pat.match(raw or "")
+        if m:
+            return (m.group(2) or "").strip() or raw
+    return raw
+
+
+def build_reasoning_chain(mode: str, task_type: str) -> dict[str, Any]:
+    label = TASK_TYPE_LABELS.get(task_type, task_type)
+    focus = TASK_REASONING_FOCUS.get(task_type, TASK_REASONING_FOCUS["general"])
+    if mode == "CHAT":
+        return {"name": "轻回应链", "task_type": task_type, "steps": [
+            "判断是否只是寒暄或确认",
+            "用一句自然的话回应，不展开分析",
+        ]}
+    if mode == "DIRECT":
+        return {"name": f"{label}·字面直办链", "task_type": task_type, "steps": [
+            "确认字面要完成的单一动作",
+            "确认做到什么程度算完成",
+            "判断执行中是否暴露出需要升档的底层问题",
+        ]}
+    if mode == "STANDARD_DEEP":
+        return {"name": f"{label}·标准解码链", "task_type": task_type, "steps": [
+            "意图解码：为什么现在提这件事，背后真正卡住的是什么",
+            "目标对齐：最终要改变哪个结果，不停在随口举的例子上",
+            "约束提取：受众、篇幅、格式、不能碰的地方",
+            focus,
+            "缺口补齐：从说到真正见效，中间还缺哪几步",
+            "方案收敛：选定做法，并写出可逐条核对的验收标准",
+        ]}
+    return {"name": f"{label}·深度多视角链", "task_type": task_type, "steps": [
+        "意图解码：为什么现在提这件事，背后真正卡住的是什么",
+        "目标对齐：最终要改变哪个结果，不停在随口举的例子上",
+        "约束提取：受众、篇幅、格式、资源限制、不能碰的地方",
+        focus,
+        "多视角反查：从使用者、外部受众、长期维护三个角度找盲点和反例",
+        "缺口补齐：从说到真正见效，中间还缺哪几步",
+        "举一反三：顺着同一目标，找 2 条以上更高杠杆的动作",
+        "方案收敛：选定做法，并写出可逐条核对的验收标准",
+    ]}
+
+
+def build_action_chain(mode: str, task_type: str) -> dict[str, Any]:
+    label = TASK_TYPE_LABELS.get(task_type, task_type)
+    focus = TASK_ACTION_FOCUS.get(task_type, TASK_ACTION_FOCUS["general"])
+    if mode == "CHAT":
+        return {"name": "轻回应执行链", "task_type": task_type, "steps": [
+            "直接回复",
+            "不创建任务、不写计划",
+        ]}
+    if mode == "DIRECT":
+        return {"name": f"{label}·单步直办链", "task_type": task_type, "steps": [
+            "按字面执行这一个动作",
+            "核对结果与请求一致",
+            "交付结果；若发现底层故障，说明并建议升档",
+        ]}
+    if mode == "STANDARD_DEEP":
+        return {"name": f"{label}·标准交付链", "task_type": task_type, "steps": [
+            "盘点已有资产：先翻现有文件、素材和历史记录，不从零猜",
+            "补齐上下文：写清背景、约束与验收标准，缺关键信息才提问",
+            focus,
+            "对照验收标准逐条自查，不合格的自己改",
+            "交付真实成品并附可核对的位置；只给计划或清单不算完成",
+        ]}
+    return {"name": f"{label}·深度交付链", "task_type": task_type, "steps": [
+        "盘点已有资产：先翻现有文件、素材、历史返工记录和可复用方案",
+        "补齐上下文：写清背景、约束与验收标准，缺关键信息才提问",
+        "先做最小可行验证，确认方向对再展开",
+        focus,
+        "对照验收标准逐条硬校验，并换一个视角复查一遍",
+        "把举一反三里最高杠杆的一条顺手落地或明确列出",
+        "交付真实成品并附验证证据；只给定时任务、周计划或空 SOP 不算完成",
+    ]}
+
+
+def build_prompt_skeleton(mode: str, task_type: str, raw: str, reasoning: dict[str, Any], action: dict[str, Any]) -> dict[str, Any]:
+    label = TASK_TYPE_LABELS.get(task_type, task_type)
+    request = _strip_prefix(raw) or "（空输入）"
+    if mode == "CHAT":
+        background = f"这是一条闲聊或确认：「{request}」。"
+        constraints = "简短、自然，不展开分析，不创建任务。"
+        acceptance = "对方感到被正常回应即可。"
+    elif mode == "DIRECT":
+        background = f"用户要按字面完成一件单步事项：「{request}」。任务类型：{label}。"
+        constraints = "只做字面要求的这一件事，不发散、不额外扩线；保持原有格式和命名。"
+        acceptance = "动作已完成，结果与请求一致，并且已经核对过。"
+    else:
+        depth = "深度" if mode == "HEAVY_DEEP" else "标准"
+        background = (
+            f"用户原话：「{request}」。任务类型：{label}，按{depth}档处理。"
+            "先弄清这件事给谁用、为什么现在提、现在卡在哪，再开始动手。"
+        )
+        constraints = (
+            "遵守用户给出的篇幅、格式、语言和命名；不改动用户没要求改的部分；"
+            "不绑定某一个模型或内部工具；不用定时任务、周计划或空 SOP 代替当下交付。"
+        )
+        acceptance = (
+            "交付的是真实、可核对的成品（文件、代码、数据或成稿），不是建议清单；"
+            "结果对准用户真正要改变的目标；已按验收标准逐条自查并写明核对结果。"
+        )
+    r_lines = "\n".join(f"{i}. {s}" for i, s in enumerate(reasoning["steps"], 1))
+    a_lines = "\n".join(f"{i}. {s}" for i, s in enumerate(action["steps"], 1))
+    template = (
+        "【背景】\n" + background + "\n\n"
+        "【约束】\n" + constraints + "\n\n"
+        "【验收标准】\n" + acceptance + "\n\n"
+        f"【思维链：{reasoning['name']}】\n" + r_lines + "\n\n"
+        f"【行为链：{action['name']}】\n" + a_lines
+    )
+    return {
+        "background": background,
+        "constraints": constraints,
+        "acceptance": acceptance,
+        "template": template,
+    }
+
+
+def attach_chains(result: dict[str, Any], raw: str) -> dict[str, Any]:
+    mode = result["mode"]
+    task_type = classify_task_type(raw, mode)
+    reasoning = build_reasoning_chain(mode, task_type)
+    action = build_action_chain(mode, task_type)
+    result["task_type"] = task_type
+    result["reasoning_chain"] = reasoning
+    result["action_chain"] = action
+    result["prompt_skeleton"] = build_prompt_skeleton(mode, task_type, raw, reasoning, action)
+    return result
+
+
+def render_prompt(result: dict[str, Any], raw: str) -> str:
+    """Copy-paste block that upgrades the context for any model."""
+    sk = result["prompt_skeleton"]
+    lines = [
+        "# 增强上下文（由 ai-intent-router 生成，适用于任意大模型）",
+        "# AI Model + Context = Output",
+        "",
+        f"路由档位：{result['mode']} ｜ 模型槽位：{result['model_tier']}（{result['model_slot']}） ｜ 任务类型：{TASK_TYPE_LABELS.get(result['task_type'], result['task_type'])}",
+        "",
+        "在回答下面的请求前，请先按这个顺序准备，再开始作答：",
+        "",
+        sk["template"],
+        "",
+        "【用户原话】",
+        (raw or "").strip() or "（空输入）",
+        "",
+        "做完后对照【验收标准】自查；只交计划不算完成。缺关键信息时先问我，不要自行脑补方向。",
+    ]
+    return "\n".join(lines)
+
+
+def render_human(result: dict[str, Any]) -> str:
+    rc = result["reasoning_chain"]
+    ac = result["action_chain"]
+    sk = result["prompt_skeleton"]
+    out = [
+        f"档位：{result['mode']} ｜ 模型槽位：{result['model_tier']}（{result['model_slot']}） ｜ 任务类型：{result['task_type']}",
+        f"判定：{result['reason']}",
+        "",
+        f"思维链 reasoning_chain：{rc['name']}",
+    ]
+    out += [f"  {i}. {s}" for i, s in enumerate(rc["steps"], 1)]
+    out += ["", f"行为链 action_chain：{ac['name']}"]
+    out += [f"  {i}. {s}" for i, s in enumerate(ac["steps"], 1)]
+    out += [
+        "",
+        "提示词骨架 prompt_skeleton：",
+        f"  背景：{sk['background']}",
+        f"  约束：{sk['constraints']}",
+        f"  验收标准：{sk['acceptance']}",
+    ]
+    if result.get("quota_decision"):
+        out += ["", f"额度决策：{result['quota_decision']}"]
+    nvi = result.get("next_value_inference")
+    if isinstance(nvi, dict) and nvi.get("suggestion"):
+        out += [f"下一步高价值动作：{nvi['suggestion']}"]
+    return "\n".join(out)
+
+
+
+def _route_intent_core(text: str, model_map: dict[str, str] | None = None) -> dict[str, Any]:
     cmap = model_map if model_map is not None else load_model_map()
     raw = (text or "").strip()
     if not raw:
@@ -438,6 +690,131 @@ def route_intent(text: str, model_map: dict[str, str] | None = None) -> dict[str
         signals,
         cmap,
     )
+
+
+
+def route_intent(text: str, model_map: dict[str, str] | None = None) -> dict[str, Any]:
+    raw = (text or "").strip()
+    return attach_chains(_route_intent_core(text, model_map), raw)
+
+
+def selftest_chains() -> int:
+    """Assertions for reasoning_chain, action_chain, prompt_skeleton, --emit-prompt and --human."""
+    import subprocess
+
+    failed = 0
+    total = 0
+
+    def check(name: str, cond: bool, detail: str) -> None:
+        nonlocal failed, total
+        total += 1
+        if not cond:
+            failed += 1
+        print(f"{'PASS' if cond else 'FAIL'} {name} | {detail}")
+
+    def cli(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *args],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    content = route_intent("帮我给小红书写一篇 AI 工具对比文案", DEFAULT_MODEL_MAP)
+    rc = content.get("reasoning_chain") or {}
+    check(
+        "reasoning_chain_named_steps",
+        isinstance(rc, dict) and bool(rc.get("name")) and isinstance(rc.get("steps"), list) and len(rc.get("steps") or []) >= 4,
+        f"name={rc.get('name')} steps={len(rc.get('steps') or [])}",
+    )
+    check(
+        "content_task_type",
+        content.get("task_type") == "content" and "内容创作" in str(rc.get("name")),
+        f"task_type={content.get('task_type')} name={rc.get('name')}",
+    )
+
+    ac = content.get("action_chain") or {}
+    action_text = " ".join(ac.get("steps") or [])
+    check(
+        "action_chain_inventory_then_deliver",
+        isinstance(ac, dict)
+        and bool(ac.get("name"))
+        and "盘点已有资产" in action_text
+        and "交付" in action_text
+        and len(ac.get("steps") or []) >= 4,
+        f"name={ac.get('name')} steps={len(ac.get('steps') or [])}",
+    )
+
+    sk = content.get("prompt_skeleton") or {}
+    tmpl = str(sk.get("template") or "")
+    check(
+        "prompt_skeleton_three_sections",
+        all(k in sk and sk.get(k) for k in ("background", "constraints", "acceptance"))
+        and "【背景】" in tmpl and "【约束】" in tmpl and "【验收标准】" in tmpl,
+        "background/constraints/acceptance present",
+    )
+
+    coding = route_intent("帮我写一个 Python 脚本实现批量重命名", DEFAULT_MODEL_MAP)
+    debug = route_intent("线上接口报错了，帮我排查修复", DEFAULT_MODEL_MAP)
+    research = route_intent("调研一下有没有类似的开源方案可以对比", DEFAULT_MODEL_MAP)
+    arch = route_intent("深度分析：这套系统架构和路由机制为什么反复出问题", DEFAULT_MODEL_MAP)
+    check(
+        "task_type_keywords",
+        coding.get("task_type") == "coding"
+        and debug.get("task_type") == "debug"
+        and research.get("task_type") == "research"
+        and arch.get("task_type") == "architecture",
+        f"coding={coding.get('task_type')} debug={debug.get('task_type')} research={research.get('task_type')} arch={arch.get('task_type')}",
+    )
+
+    chat = route_intent("好的，收到！", DEFAULT_MODEL_MAP)
+    direct = route_intent("现在几点", DEFAULT_MODEL_MAP)
+    heavy = route_intent("深度分析：我们的视频管线为什么涨粉慢", DEFAULT_MODEL_MAP)
+    check(
+        "chains_follow_mode",
+        chat["mode"] == "CHAT" and chat["reasoning_chain"]["name"] == "轻回应链"
+        and direct["mode"] == "DIRECT" and "直办" in direct["action_chain"]["name"]
+        and heavy["mode"] == "HEAVY_DEEP" and "深度" in heavy["reasoning_chain"]["name"]
+        and len(heavy["reasoning_chain"]["steps"]) > len(content["reasoning_chain"]["steps"]),
+        f"chat={chat['reasoning_chain']['name']} direct={direct['action_chain']['name']} heavy={heavy['reasoning_chain']['name']}",
+    )
+
+    text_std = "帮我优化一下出片质量"
+    abundant = {"main": {"remaining_pct": 75, "hours_to_reset": 24}, "deep": {"remaining_pct": 65, "hours_to_reset": 18}}
+    up = apply_quota_and_history(route_intent(text_std, DEFAULT_MODEL_MAP), text_std, abundant, [], DEFAULT_MODEL_MAP)
+    check(
+        "quota_upgrade_reselects_deep_chain",
+        up["mode"] == "HEAVY_DEEP" and "深度" in up["reasoning_chain"]["name"] and "深度" in up["action_chain"]["name"],
+        f"mode={up['mode']} reasoning={up['reasoning_chain']['name']} action={up['action_chain']['name']}",
+    )
+
+    emitted = cli(["帮我给小红书写一篇 AI 工具对比文案", "--emit-prompt"])
+    out = emitted.stdout
+    check(
+        "emit_prompt_copy_paste_block",
+        emitted.returncode == 0
+        and "AI Model + Context = Output" in out
+        and "【背景】" in out and "【约束】" in out and "【验收标准】" in out
+        and "思维链" in out and "行为链" in out
+        and "帮我给小红书写一篇 AI 工具对比文案" in out
+        and not out.lstrip().startswith("{"),
+        f"rc={emitted.returncode} chars={len(out)}",
+    )
+
+    human = cli(["深度分析：我们的视频管线为什么涨粉慢", "--human"])
+    check(
+        "human_mode_shows_three_fields",
+        human.returncode == 0
+        and "reasoning_chain" in human.stdout
+        and "action_chain" in human.stdout
+        and "prompt_skeleton" in human.stdout
+        and "HEAVY_DEEP" in human.stdout,
+        f"rc={human.returncode}",
+    )
+
+    print(f"chain selftest: {'PASS' if failed == 0 else f'FAIL({failed})'} ({total - failed}/{total})")
+    return 0 if failed == 0 else 1
 
 
 def selftest() -> int:
@@ -550,14 +927,18 @@ def main(argv: list[str]) -> int:
     parser.add_argument("text", nargs="*", help="Input request text (reads stdin if omitted)")
     parser.add_argument("--quota-json", default=None, help="Path to quota JSON file or inline JSON")
     parser.add_argument("--history-file", default=None, help="Path to recent task history JSON or JSONL")
-    parser.add_argument("--selftest", action="store_true", help="Run built-in 20-case self-test")
+    parser.add_argument("--selftest", action="store_true", help="Run built-in self-test (routing, quota, chains)")
+    parser.add_argument("--emit-prompt", action="store_true", help="Print a copy-paste enhanced context prompt for any model")
+    parser.add_argument("--human", action="store_true", help="Print a human-readable routing summary")
     args = parser.parse_args(argv[1:])
 
     if args.selftest:
         rc1 = selftest()
         rc2 = selftest_quota()
-        print(f"ALL SELFTEST: {'PASS (20/20)' if (rc1 == 0 and rc2 == 0) else 'FAIL'}")
-        return 0 if rc1 == 0 and rc2 == 0 else 1
+        rc3 = selftest_chains()
+        ok = rc1 == 0 and rc2 == 0 and rc3 == 0
+        print(f"ALL SELFTEST: {'PASS' if ok else 'FAIL'} (intent 10 + quota 10 + chains 9)")
+        return 0 if ok else 1
 
     text = " ".join(args.text) if args.text else sys.stdin.read()
     model_map = load_model_map()
@@ -568,7 +949,12 @@ def main(argv: list[str]) -> int:
     if args.quota_json or args.history_file:
         result = apply_quota_and_history(result, (text or "").strip(), quota, history, model_map)
         result["base_mode"] = base_mode
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.emit_prompt:
+        print(render_prompt(result, text))
+    elif args.human:
+        print(render_human(result))
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

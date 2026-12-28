@@ -1,7 +1,7 @@
 # ai-intent-router
 
 > **别再硬省额度返工 5 轮，也别在额度刷新前随便找事瞎烧。**
-> 一套**零 Token 消耗、完全模型无关**的 AI Agent 三段式提效工具：**前置智能路由（意图 + 额度 + 历史任务）+ 五维意图解码 + 防敷衍结案硬校验**。
+> 一套**零 Token 消耗、完全模型无关**的 AI Agent 提效工具：**前置智能路由（意图 + 额度 + 历史任务）+ 自动选思维链 / 行为链 + 定向提示词骨架 + 五维意图解码 + 防敷衍结案硬校验**。
 
 中文 | [English](README_EN.md)
 
@@ -28,10 +28,67 @@
 | 阶段 | 工具 / 资产 | 解决什么问题 |
 | :--- | :--- | :--- |
 | **1. 前置智能判断层** | `ai-intent-router` | 纯本地毫秒级判断，零 Token 消耗。同时吃 **输入复杂度 + 各套餐剩余额度/刷新倒计时 + 历史返工/未收尾任务**，自动选档（`light` / `main` / `deep`），富余额度自动推演高价值补位动作。 |
+| **1b. 思维链 / 行为链 / 提示词骨架** | `reasoning_chain` / `action_chain` / `prompt_skeleton`，以及 `--emit-prompt` | 按档位和任务类型选好思考顺序与执行步骤，并给出背景 / 约束 / 验收标准三段骨架。公式：**AI Model + Context = Output**。 |
 | **2. 五维意图解码** | `prompts/five-question-decoder.md` | 动手前先用 5 问重写问题定义（触发点 / 真实目的 / 隐含缺口 / 举一反三 / 当下第一波），拒绝按字面敷衍。 |
 | **3. 零孤岛入口 + 结案硬校验** | `install.sh --init-project` + `ai-intent-gate` | 自动把规则挂进项目 `AGENTS.md` 与 `.cursor/rules/` 消灭规则孤岛；结案前硬校验 `INTENT_CARD.md`，只交定时任务、周计划或空头 SOP 的伪闭环直接报错打回。 |
 
 ---
+
+
+## AI Model + Context = Output：自动选思维链、行为链和定向提示词
+
+同样的模型、同样的输入，结果可以差出一大截。模型这一半大家共用，拉开差距的是上下文：背景、约束、验收标准，以及模型按什么顺序想、按什么步骤做。
+
+`ai-intent-router` 在判定档位（`CHAT` / `DIRECT` / `STANDARD_DEEP` / `HEAVY_DEEP`）之后，再用轻量关键词识别任务类型（`coding` / `research` / `content` / `architecture` / `debug` / `ops`），并在 JSON 里给出三个一等字段：
+
+| 字段 | 作用 |
+| :--- | :--- |
+| `reasoning_chain` | 思维链名称 + 思考步骤。深度档会走到「意图解码 → 约束提取 → 多视角反查 → 方案收敛」。 |
+| `action_chain` | 行为链名称 + 执行步骤。深度档会走到「盘点已有资产 → 产出第一版真产物 → 对照验收硬校验 → 交付」。 |
+| `prompt_skeleton` | 定向提示词骨架，固定三段：背景 / 约束 / 验收标准，并附上本次选中的两条链，可直接喂给任意大模型。 |
+
+```bash
+# JSON：档位 + 思维链 + 行为链 + 提示词骨架
+ai-intent-router "帮我给小红书写一篇 AI 工具对比文案"
+
+# 人类可读摘要
+ai-intent-router "帮我给小红书写一篇 AI 工具对比文案" --human
+
+# 直接打印可复制粘贴给任意 AI 的增强上下文
+ai-intent-router "帮我给小红书写一篇 AI 工具对比文案" --emit-prompt
+```
+
+`--emit-prompt` 示例输出（节选）：
+
+```text
+# 增强上下文（由 ai-intent-router 生成，适用于任意大模型）
+# AI Model + Context = Output
+
+路由档位：STANDARD_DEEP ｜ 模型槽位：main（main-model） ｜ 任务类型：内容创作
+
+【背景】
+用户原话：「帮我给小红书写一篇 AI 工具对比文案」。任务类型：内容创作，按标准档处理。
+
+【约束】
+遵守用户给出的篇幅、格式、语言和命名；不改动用户没要求改的部分。
+
+【验收标准】
+交付的是真实、可核对的成品，不是建议清单。
+
+【思维链：内容创作·标准解码链】
+1. 意图解码：为什么现在提这件事，背后真正卡住的是什么
+2. 目标对齐：最终要改变哪个结果，不停在随口举的例子上
+3. 约束提取：受众、篇幅、格式、不能碰的地方
+...
+
+【行为链：内容创作·标准交付链】
+1. 盘点已有资产：先翻现有文件、素材和历史记录，不从零猜
+2. 补齐上下文：写清背景、约束与验收标准，缺关键信息才提问
+3. 产出可直接发布的第一版成稿（标题、正文、必要配图说明）
+...
+```
+
+如果带了额度参数并且档位被升级，思维链和行为链会按升级后的档位重新选择。
 
 ## 一行命令一键安装
 
@@ -59,7 +116,7 @@ bash install.sh --init-project /path/to/your-project
 
 ## 30 秒实操示例
 
-### 1. 运行内置自测（20 个路由用例 + 8 个结案校验用例）
+### 1. 运行内置自测（10 个意图用例 + 10 个额度用例 + 9 个链路用例，另有 8 个结案校验用例）
 
 ```bash
 ai-intent-router --selftest
@@ -136,7 +193,7 @@ bash install.sh --init-project /path/to/your-repo
 ```
 
 它会自动完成三件事（幂等，重复运行安全）：
-1. 在 `AGENTS.md` 追加极简规则指针（兼容 Codex / Claude Code / OpenCode 等所有支持 `AGENTS.md` 的工具）；
+1. 在 `AGENTS.md` 追加规则指针，并在 `CLAUDE.md` 追加思维链 / 行为链片段（兼容支持 `AGENTS.md` 的工具）；
 2. 生成 `.cursor/rules/ai-intent-router.mdc`（`alwaysApply: true`，Cursor 开箱即用）；
 3. 生成 `INTENT_CARD.md` 标准五维解码卡模板。
 
@@ -153,7 +210,9 @@ ai-intent-router/
 ├── prompts/
 │   └── five-question-decoder.md     # 可直接复制给任意大模型的五问模板
 ├── templates/
-│   └── INTENT_CARD.md               # 标准五维意图解码卡模板
+│   ├── INTENT_CARD.md               # 标准五维意图解码卡模板
+│   ├── AGENTS.snippet.md            # 可复制进 AGENTS.md 的规则片段
+│   └── CLAUDE.snippet.md            # 可复制进 CLAUDE.md 的规则片段
 ├── examples/
 │   ├── quota.example.json           # 套餐剩余额度示例
 │   └── history.example.jsonl        # 近期历史任务/返工记录示例

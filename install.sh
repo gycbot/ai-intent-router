@@ -19,7 +19,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --init-project [DIR]   Initialize AGENTS.md rule pointer, .cursor/rules/ai-intent-router.mdc,
+  --init-project [DIR]   Initialize AGENTS.md rule pointer, CLAUDE.md snippet, .cursor/rules/ai-intent-router.mdc,
                          and INTENT_CARD.md in DIR (default: current directory).
   --bin-dir DIR          Install CLI executables to DIR (default: ~/.local/bin).
   --config-dir DIR       Install default config to DIR (default: ~/.config/ai-intent-router).
@@ -101,6 +101,8 @@ fi
 
 fetch_file "prompts/five-question-decoder.md" "$CONFIG_DIR/five-question-decoder.md"
 fetch_file "templates/INTENT_CARD.md" "$CONFIG_DIR/INTENT_CARD.md"
+fetch_file "templates/AGENTS.snippet.md" "$CONFIG_DIR/AGENTS.snippet.md"
+fetch_file "templates/CLAUDE.snippet.md" "$CONFIG_DIR/CLAUDE.snippet.md"
 
 if [[ -n "$INIT_PROJECT" ]]; then
   mkdir -p "$INIT_PROJECT"
@@ -117,11 +119,15 @@ if [[ -n "$INIT_PROJECT" ]]; then
 <!-- ai-intent-router:start -->
 ## Intent Routing & Anti-Fluff Execution Protocol
 
+AI Model + Context = Output. The model is shared; the gap is context.
+
 Before acting on any non-trivial user request:
 1. Run `ai-intent-router "<user request>"` (optionally with `--quota-json` and `--history-file`) to select the right tier (`light` / `main` / `deep`).
-2. In `STANDARD_DEEP` or `HEAVY_DEEP` mode, fill `INTENT_CARD.md` using the 5-Question Decoder (Trigger, Real Goal, Hidden Gaps, Leverage Actions, Immediate First Wave) before writing code or plans.
-3. Deliver a real, verifiable first-wave artifact right now—never substitute a cron job, weekly plan, or SOP for immediate execution.
-4. Before closing, run `ai-intent-gate INTENT_CARD.md` and fix any FAIL before replying.
+2. Follow the returned `reasoning_chain` (thinking order) and `action_chain` (execution steps).
+3. Use `prompt_skeleton` (background / constraints / acceptance criteria), or run `ai-intent-router "<user request>" --emit-prompt` for a copy-paste context block.
+4. In `STANDARD_DEEP` or `HEAVY_DEEP` mode, fill `INTENT_CARD.md` using the 5-Question Decoder (Trigger, Real Goal, Hidden Gaps, Leverage Actions, Immediate First Wave) before writing code or plans.
+5. Deliver a real, verifiable first-wave artifact right now—never substitute a cron job, weekly plan, or SOP for immediate execution.
+6. Before closing, run `ai-intent-gate INTENT_CARD.md` and fix any FAIL before replying.
 <!-- ai-intent-router:end -->
 EOF
     echo "    Updated $AGENTS_FILE"
@@ -137,6 +143,7 @@ alwaysApply: true
 # AI Intent Router & Anti-Fluff Gate
 
 - For non-chat requests, classify intent first with `ai-intent-router`.
+- Follow the returned `reasoning_chain` and `action_chain`, and fill `prompt_skeleton` (background / constraints / acceptance criteria). `--emit-prompt` prints a copy-paste block for any model.
 - Before answering complex requests, rewrite the problem with 5 questions in `INTENT_CARD.md`:
   1. Trigger (why now, what is actually blocked)
   2. Real Goal (final outcome to change, beyond literal wording)
@@ -147,6 +154,17 @@ alwaysApply: true
 - Run `ai-intent-gate INTENT_CARD.md` before finalizing.
 EOF
   echo "    Wrote $PROJ_DIR/.cursor/rules/ai-intent-router.mdc"
+
+  CLAUDE_FILE="$PROJ_DIR/CLAUDE.md"
+  if [[ -f "$CLAUDE_FILE" ]] && grep -qF "ai-intent-router" "$CLAUDE_FILE"; then
+    echo "    CLAUDE.md already mentions ai-intent-router (skipped)"
+  elif [[ -f "$CONFIG_DIR/CLAUDE.snippet.md" ]]; then
+    {
+      echo ""
+      cat "$CONFIG_DIR/CLAUDE.snippet.md"
+    } >> "$CLAUDE_FILE"
+    echo "    Updated $CLAUDE_FILE"
+  fi
 
   if [[ ! -f "$PROJ_DIR/INTENT_CARD.md" ]]; then
     cp "$CONFIG_DIR/INTENT_CARD.md" "$PROJ_DIR/INTENT_CARD.md"
