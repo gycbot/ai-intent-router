@@ -1,0 +1,14 @@
+{
+  "light": {
+    "remaining_pct": 92,
+    "hours_to_reset": 16
+  },
+  "main": {
+    "remaining_pct": 74,
+    "hours_to_reset": 18
+  },
+  "deep": {
+    "remaining_pct": 62,
+    "hours_to_reset": 18
+  }
+}

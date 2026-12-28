@@ -1,0 +1,4 @@
+{"title":"视频字幕边缘裁切返工","type":"video","direction":"内容质量","rework":true,"closed":false,"pain":"字幕安全区裁切"}
+{"title":"封面标题与背景对比度不足","type":"video","direction":"内容质量","rework":true,"closed":false,"pain":"字幕安全区裁切"}
+{"title":"落地页首屏加载优化","type":"web","direction":"转化率","rework":false,"closed":true}
+{"title":"自动化测试脚本补全","type":"dev","direction":"研发效率","status":"open","pain":"回归用例缺失"}
