@@ -90,6 +90,65 @@ ai-intent-router "帮我给小红书写一篇 AI 工具对比文案" --emit-prom
 
 如果带了额度参数并且档位被升级，思维链和行为链会按升级后的档位重新选择。
 
+## 条件记忆切片 + 外部状态锚点（省下 89.4% 记忆上下文开销）
+
+把所有规则和历史经验一股脑塞进 `CLAUDE.md` / `AGENTS.md`，踩过坑的人都知道后果：
+- 规则一多，每次对话不管需不需要都把几千字全塞进去，**上下文越塞越脏、模型越答越钝**；
+- 新规覆盖旧规时，旧经验还躺在同一份长文档里，模型反复犯早就修过的老错；
+- 对话一长触发自动压缩，当前主目标、已定决策和红线禁区瞬间失忆。
+
+我们在对比了多个轻量文件记忆方案（分层热/温/冷文件、冲突废止标记、压缩后重锚、路径/信号条件路由）后，**避开了重型向量库和召回易掉队的词面矩阵**，直接用 Python 标准库把两件最实用的事融进了路由层：
+
+1. **条件记忆切片库（`scripts/memory.py` → `.intent-router/memory.json`）**
+   - 只有当当前输入或判出的任务类型命中 `signals` 时才注入对应 `active` 条目（`hard_rule` > `preference` > `lesson`），硬上限 **3 条 / 1200 字符**；
+   - **对不上信号就零字节注入**（闲聊或无关任务 `injected_chars = 0`，绝不污染上下文）；
+   - 支持 `cooldown_turns` 冷却防刷屏，支持 `--memory-supersede <old_id> <new_id>` 直接打废旧规则，杜绝旧规回魂；
+   - 每次路由在 JSON / `--human` / `--emit-prompt` 中全程留痕：`injected_memory_ids`、`injected_chars`、`skipped_reason`。
+
+2. **外部状态锚点（`scripts/state.py` → `.intent-router/state.json`）**
+   - 独立于对话上下文保存当前 `goal`（主目标）、`active_items`（进行中）、`decisions`（已定决策）、`forbidden`（红线禁区）、`next_step`（下一步）；
+   - 压缩或新开会话后跑 `ai-intent-router --reanchor` 一键吐出强锚定块，并显式声明「历史对话摘要与旧记录仅作参考，不覆盖用户当前请求与硬规则」。
+
+### 实测对比（20 条真实规则 × 10 个典型任务，可复现）
+
+运行 `python3 benchmarks/memory_ab_bench.py` 的实测结果：
+
+| 指标 | 整包全塞基线（18 条活跃规则每轮全注入） | 条件按需注入（上限 3 条 / 1200 字） | 实测变化 |
+| :--- | :---: | :---: | :---: |
+| 10 轮总注入字符 / 估算 Token | 17,190 字符（约 8,595 Token） | **1,817 字符（约 908 Token）** | **节省 89.4%** |
+| 单轮平均注入规则数 | 18.0 条 | **1.8 条** | **减少 90%** |
+| 无关噪声规则剔除率 | 0% | **100.0%** | 零冗余干扰 |
+| 范围外任务零误注入率 | 0%（闲聊/直办照塞全包） | **100.0%（2/2 零字节）** | 彻底不污染 |
+| 核心规则召回率 / 已废止旧规泄漏 | 100% / 易混入旧规 | **100.0% / 0 泄漏** | 冲突彻底隔离 |
+
+### 常用命令
+
+```bash
+# 1. 新增条件记忆（trust: hard_rule / preference / lesson）
+ai-intent-router --memory-add \
+  --id rule-01 --title "教程先讲踩坑与省时" \
+  --signals "教程,文案,content" --trust hard_rule \
+  --content "写教程先讲真实踩坑和浪费的时间，再讲用完省下多少时间。"
+
+# 2. 新规替代旧规（直接打废旧条，后续永不注入）
+ai-intent-router --memory-supersede rule-old rule-01
+ai-intent-router --memory-list --human          # 默认只看 active
+ai-intent-router --memory-list --all --human    # 查看含已废止条目
+
+# 3. 写入外部状态锚点 & 压缩后一键重锚
+ai-intent-router --anchor-set \
+  --goal "打通条件记忆与状态锚点" \
+  --active "跑通对比基准" --decision "零第三方依赖" \
+  --forbidden "禁止硬编码个人模型档位" --next-step "跑反向验证"
+ai-intent-router --anchor-show
+ai-intent-router --reanchor
+
+# 4. 路由时自动按需挂载命中记忆 + 状态锚点并全程留痕
+ai-intent-router "帮我写一篇工具教程文案" --emit-prompt
+```
+
+---
+
 ## 一行命令一键安装
 
 仅需 `python3`（3.9+，零第三方依赖）：
@@ -205,8 +264,14 @@ bash install.sh --init-project /path/to/your-repo
 ai-intent-router/
 ├── install.sh                       # 一键安装 + 项目初始化脚本
 ├── scripts/
-│   ├── intent_router.py             # 前置智能判断层（意图 + 额度 + 历史任务）
+│   ├── intent_router.py             # 前置智能判断层（意图 + 额度 + 记忆 + 状态锚点）
+│   ├── memory.py                    # 条件记忆切片库（零字节不命中 + 冷却 + 冲突废止）
+│   ├── state.py                     # 外部状态锚点与压缩后强重锚（.intent-router/state.json）
 │   └── check_intent_gate.py         # 五维解码卡防敷衍结案硬校验
+├── tests/
+│   └── test_memory_and_state.py     # 条件记忆、状态锚点与反向验证（变异必红）测试
+├── benchmarks/
+│   └── memory_ab_bench.py           # 20 规则 × 10 任务整包 vs 条件注入可复现对比脚本
 ├── prompts/
 │   └── five-question-decoder.md     # 可直接复制给任意大模型的五问模板
 ├── templates/

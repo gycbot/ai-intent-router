@@ -77,11 +77,13 @@ fetch_file() {
 
 command -v python3 >/dev/null 2>&1 || { echo "Error: python3 (>=3.9) is required." >&2; exit 1; }
 
-mkdir -p "$BIN_DIR" "$CONFIG_DIR"
+mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$CONFIG_DIR/lib"
 
 echo "==> Installing CLI commands to $BIN_DIR ..."
 fetch_file "scripts/intent_router.py" "$BIN_DIR/ai-intent-router"
 fetch_file "scripts/check_intent_gate.py" "$BIN_DIR/ai-intent-gate"
+fetch_file "scripts/memory.py" "$CONFIG_DIR/lib/memory.py"
+fetch_file "scripts/state.py" "$CONFIG_DIR/lib/state.py"
 chmod +x "$BIN_DIR/ai-intent-router" "$BIN_DIR/ai-intent-gate"
 
 echo "==> Installing default config and prompt to $CONFIG_DIR ..."

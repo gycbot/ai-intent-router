@@ -42,6 +42,22 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+
+def _import_sibling_modules() -> tuple[Any, Any]:
+    script_dir = str(Path(__file__).resolve().parent)
+    cfg_lib = str(
+        Path(os.environ.get("AI_INTENT_ROUTER_CONFIG_DIR", str(Path.home() / ".config" / "ai-intent-router"))) / "lib"
+    )
+    for candidate in (script_dir, cfg_lib):
+        if candidate not in sys.path and Path(candidate).is_dir():
+            sys.path.insert(0, candidate)
+    import memory as _memory_mod  # type: ignore
+    import state as _state_mod  # type: ignore
+    return _memory_mod, _state_mod
+
+
+memory_mod, state_mod = _import_sibling_modules()
+
 DEFAULT_MODEL_MAP: dict[str, str] = {
     "none": "no-llm",
     "light": "light-model",
@@ -582,18 +598,96 @@ def attach_chains(result: dict[str, Any], raw: str) -> dict[str, Any]:
     return result
 
 
+def attach_memory_and_state(
+    result: dict[str, Any],
+    raw: str,
+    *,
+    memory_file: str | None = None,
+    state_file: str | None = None,
+    disable_memory: bool = False,
+    record_hits: bool = True,
+) -> dict[str, Any]:
+    if disable_memory:
+        result["injected_memory_ids"] = []
+        result["injected_chars"] = 0
+        result["skipped_reason"] = "disabled_by_flag"
+        result["memory_injection"] = {
+            "injected_memory_ids": [],
+            "injected_chars": 0,
+            "skipped_reason": "disabled_by_flag",
+            "cooldown_skipped_ids": [],
+            "matched_total": 0,
+            "items": [],
+        }
+        result["state_anchor"] = None
+        return result
+
+    mem_path = memory_mod.resolve_memory_path(memory_file)
+    mem_res = memory_mod.route_memories(
+        mem_path,
+        text=raw,
+        mode=result["mode"],
+        task_type=result.get("task_type") or "general",
+        route_signals=result.get("signals") or [],
+        record_hits=record_hits,
+    )
+    result["injected_memory_ids"] = mem_res["injected_memory_ids"]
+    result["injected_chars"] = mem_res["injected_chars"]
+    result["skipped_reason"] = mem_res["skipped_reason"]
+    result["memory_injection"] = {
+        "injected_memory_ids": mem_res["injected_memory_ids"],
+        "injected_chars": mem_res["injected_chars"],
+        "skipped_reason": mem_res["skipped_reason"],
+        "cooldown_skipped_ids": mem_res["cooldown_skipped_ids"],
+        "matched_total": mem_res["matched_total"],
+        "items": mem_res["items"],
+    }
+
+    st_path = state_mod.resolve_state_path(state_file)
+    st_obj = state_mod.load_state(st_path)
+    result["state_anchor"] = st_obj if state_mod.has_content(st_obj) else None
+    return result
+
+
+def _render_memory_lines(result: dict[str, Any]) -> str:
+    mi = result.get("memory_injection") or {}
+    items = mi.get("items") or []
+    if not items:
+        return ""
+    tag_map = {"hard_rule": "硬规则", "preference": "偏好", "lesson": "踩坑经验"}
+    lines: list[str] = []
+    for item in items:
+        tlabel = tag_map.get(item.get("trust", ""), item.get("trust", ""))
+        sigs = ", ".join((item.get("matched_signals") or [])[:3])
+        lines.append(f"- [{tlabel}｜{item['id']}] {item['title']}（命中: {sigs}）：{item['content']}")
+    return "\n".join(lines)
+
+
 def render_prompt(result: dict[str, Any], raw: str) -> str:
     """Copy-paste block that upgrades the context for any model."""
     sk = result["prompt_skeleton"]
+    mem_ids = result.get("injected_memory_ids") or []
+    mem_chars = int(result.get("injected_chars") or 0)
+    skip_reason = result.get("skipped_reason")
+    trace_ids = ",".join(mem_ids) if mem_ids else "none"
     lines = [
         "# 增强上下文（由 ai-intent-router 生成，适用于任意大模型）",
         "# AI Model + Context = Output",
+        f"# 记忆留痕：injected_memory_ids={trace_ids} | injected_chars={mem_chars} | skipped_reason={skip_reason or 'none'}",
         "",
         f"路由档位：{result['mode']} ｜ 模型槽位：{result['model_tier']}（{result['model_slot']}） ｜ 任务类型：{TASK_TYPE_LABELS.get(result['task_type'], result['task_type'])}",
         "",
         "在回答下面的请求前，请先按这个顺序准备，再开始作答：",
         "",
         sk["template"],
+    ]
+    mem_block = _render_memory_lines(result)
+    if mem_block:
+        lines += ["", "【条件记忆切片（按需注入）】", mem_block]
+    st_block = state_mod.render_state_compact(result.get("state_anchor"))
+    if st_block:
+        lines += ["", "【外部状态锚点】", st_block]
+    lines += [
         "",
         "【用户原话】",
         (raw or "").strip() or "（空输入）",
@@ -628,6 +722,16 @@ def render_human(result: dict[str, Any]) -> str:
     nvi = result.get("next_value_inference")
     if isinstance(nvi, dict) and nvi.get("suggestion"):
         out += [f"下一步高价值动作：{nvi['suggestion']}"]
+    mem_ids = result.get("injected_memory_ids") or []
+    mem_chars = int(result.get("injected_chars") or 0)
+    skip_reason = result.get("skipped_reason")
+    out += [
+        "",
+        f"记忆留痕：injected_memory_ids={mem_ids} ｜ injected_chars={mem_chars} ｜ skipped_reason={skip_reason}",
+    ]
+    if result.get("state_anchor"):
+        st = result["state_anchor"]
+        out += [f"状态锚点：已加载（主目标：{st.get('goal') or '未设'}）"]
     return "\n".join(out)
 
 
@@ -922,14 +1026,52 @@ def selftest_quota() -> int:
     return 0 if failed == 0 else 1
 
 
+def _split_csv_list(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    out: list[str] = []
+    for v in values:
+        for part in v.split(","):
+            s = part.strip()
+            if s:
+                out.append(s)
+    return out
+
+
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Model-agnostic Intent & Quota Router for AI Agents")
+    parser = argparse.ArgumentParser(description="Model-agnostic Intent, Memory & Quota Router for AI Agents")
     parser.add_argument("text", nargs="*", help="Input request text (reads stdin if omitted)")
     parser.add_argument("--quota-json", default=None, help="Path to quota JSON file or inline JSON")
     parser.add_argument("--history-file", default=None, help="Path to recent task history JSON or JSONL")
+    parser.add_argument("--memory-file", default=None, help="Path to conditional memory JSON (default: .intent-router/memory.json)")
+    parser.add_argument("--state-file", default=None, help="Path to external state anchor JSON (default: .intent-router/state.json)")
+    parser.add_argument("--no-memory", action="store_true", help="Disable conditional memory & state anchor injection")
     parser.add_argument("--selftest", action="store_true", help="Run built-in self-test (routing, quota, chains)")
     parser.add_argument("--emit-prompt", action="store_true", help="Print a copy-paste enhanced context prompt for any model")
     parser.add_argument("--human", action="store_true", help="Print a human-readable routing summary")
+
+    # Memory management CLI
+    parser.add_argument("--memory-add", action="store_true", help="Add a conditional memory entry")
+    parser.add_argument("--memory-supersede", nargs=2, metavar=("OLD_ID", "NEW_ID"), help="Mark OLD_ID as superseded by NEW_ID")
+    parser.add_argument("--memory-list", action="store_true", help="List conditional memory entries")
+    parser.add_argument("--all", dest="include_all", action="store_true", help="Include superseded entries in --memory-list")
+    parser.add_argument("--id", dest="memory_id", default=None, help="Optional explicit memory id for --memory-add")
+    parser.add_argument("--title", default=None, help="Memory title for --memory-add")
+    parser.add_argument("--signals", default=None, help="Comma-separated trigger signals for --memory-add")
+    parser.add_argument("--content", default=None, help="Memory content for --memory-add")
+    parser.add_argument("--trust", default="lesson", choices=memory_mod.VALID_TRUST, help="Trust level for --memory-add")
+    parser.add_argument("--cooldown", type=int, default=0, help="Cooldown turns for --memory-add")
+
+    # External state anchor CLI
+    parser.add_argument("--anchor-set", action="store_true", help="Create or update external state anchor (.intent-router/state.json)")
+    parser.add_argument("--anchor-show", action="store_true", help="Show external state anchor as JSON")
+    parser.add_argument("--reanchor", action="store_true", help="Print strong post-compaction / new-session re-anchor block")
+    parser.add_argument("--goal", default=None, help="Current primary goal for --anchor-set")
+    parser.add_argument("--active", action="append", default=None, help="Active item(s) for --anchor-set (repeatable or comma-separated)")
+    parser.add_argument("--decision", action="append", default=None, help="Settled decision(s) for --anchor-set (repeatable or comma-separated)")
+    parser.add_argument("--forbidden", action="append", default=None, help="Forbidden redline(s) for --anchor-set (repeatable or comma-separated)")
+    parser.add_argument("--next-step", default=None, help="Next concrete step for --anchor-set")
+
     args = parser.parse_args(argv[1:])
 
     if args.selftest:
@@ -940,6 +1082,78 @@ def main(argv: list[str]) -> int:
         print(f"ALL SELFTEST: {'PASS' if ok else 'FAIL'} (intent 10 + quota 10 + chains 9)")
         return 0 if ok else 1
 
+    # Memory management sub-operations
+    if args.memory_add:
+        mem_path = memory_mod.resolve_memory_path(args.memory_file)
+        if not args.title or not args.signals or not args.content:
+            print("Error: --memory-add requires --title, --signals, and --content", file=sys.stderr)
+            return 2
+        try:
+            entry = memory_mod.add_memory(
+                mem_path,
+                title=args.title,
+                signals=[s.strip() for s in args.signals.split(",") if s.strip()],
+                content=args.content,
+                trust=args.trust,
+                entry_id=args.memory_id,
+                cooldown_turns=args.cooldown,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.memory_supersede:
+        mem_path = memory_mod.resolve_memory_path(args.memory_file)
+        try:
+            updated = memory_mod.supersede_memory(mem_path, args.memory_supersede[0], args.memory_supersede[1])
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(updated, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.memory_list:
+        mem_path = memory_mod.resolve_memory_path(args.memory_file)
+        entries = memory_mod.list_memories(mem_path, include_superseded=args.include_all)
+        if args.human:
+            if not entries:
+                print(f"（记忆库为空：{mem_path}）")
+            else:
+                for e in entries:
+                    sup = f" -> superseded_by={e['superseded_by']}" if e["status"] == "superseded" else ""
+                    print(f"[{e['id']}] ({e['trust']}/{e['status']}{sup}) {e['title']} | signals={','.join(e['signals'])} | hits={e['hit_count']}")
+        else:
+            print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return 0
+
+    # External state anchor sub-operations
+    if args.anchor_set:
+        st_path = state_mod.resolve_state_path(args.state_file)
+        st = state_mod.set_state(
+            st_path,
+            goal=args.goal,
+            active_items=_split_csv_list(args.active),
+            decisions=_split_csv_list(args.decision),
+            forbidden=_split_csv_list(args.forbidden),
+            next_step=args.next_step,
+        )
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.anchor_show:
+        st_path = state_mod.resolve_state_path(args.state_file)
+        st = state_mod.load_state(st_path)
+        print(json.dumps(st or {}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.reanchor:
+        st_path = state_mod.resolve_state_path(args.state_file)
+        st = state_mod.load_state(st_path)
+        print(state_mod.render_reanchor(st))
+        return 0
+
     text = " ".join(args.text) if args.text else sys.stdin.read()
     model_map = load_model_map()
     result = route_intent(text, model_map)
@@ -949,6 +1163,15 @@ def main(argv: list[str]) -> int:
     if args.quota_json or args.history_file:
         result = apply_quota_and_history(result, (text or "").strip(), quota, history, model_map)
         result["base_mode"] = base_mode
+
+    result = attach_memory_and_state(
+        result,
+        (text or "").strip(),
+        memory_file=args.memory_file,
+        state_file=args.state_file,
+        disable_memory=args.no_memory,
+    )
+
     if args.emit_prompt:
         print(render_prompt(result, text))
     elif args.human:
